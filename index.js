@@ -343,6 +343,11 @@ function sceneText(sc) {
     if (sc.intim) out.push(`- Сейчас секс${sc.intim.tone?.label ? `, оттенок — ${sc.intim.tone.label.toLowerCase()}: ${sc.intim.tone.text || ''}` : ''}.`);
     else if (sc.after) out.push('- Секс только что закончился — «после»: тихо, тепло, забота, шутки вполголоса.');
     if (sc.bond) out.push(`- Эмоциональная близость: сцена держится на чувствах${sc.bond.tone?.label ? `, оттенок — ${sc.bond.tone.label.toLowerCase()}: ${sc.bond.tone.text || ''}` : ''}.`);
+    // 0.3: Пульт мастера Life (0.80) — манера, жанр и тон сцены; варианты реплик звучат так же, как пост
+    const pl = sc.pult;
+    if (Array.isArray(pl?.styles) && pl.styles.length) out.push(`- Манера сцены (Пульт мастера, задала игрок): ${pl.styles.map(x => `${x.name} — ${x.short}${x.who ? ` (только для ${x.who})` : ''}`).join('; ')}. Варианты реплик — в этой манере: тот же словарь и ритм, что у поста.`);
+    if (pl?.genre?.name) out.push(`- Жанр сцены: ${pl.genre.name}${pl.genre.phase ? `, фаза «${String(pl.genre.phase).toLowerCase()}»` : ''}.`);
+    if (pl?.tone) out.push(`- Тон сцены по ползункам: ${pl.tone}.`);
     if (String(sc.wish || '').trim()) out.push(`- Пожелание игрока к этому ответу: «${cut(String(sc.wish).trim(), 200)}» — если оно про тон, держи его и в вариантах.`);
     return out.join('\n');
 }
