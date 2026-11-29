@@ -4,9 +4,12 @@
 // (и остаётся в истории, так что модель дальше тянется к этому голосу). Оригинал всегда можно вернуть.
 // 0.2: варианты пишутся в тон сцены — режимы пульта Life (нежнятинка и др.), настроение, секс и близость, пожелание к ответу;
 // манера: «в тон» / «вперемешку» / «без сиропа» (сбивает слащавость его способом).
+// 0.3.1: реплики «микротекстом» (Life: — <whisper>Не здесь</whisper>, — шепнул он) — тоже с вариантами. Раньше закрывающий
+// тег стоял между словами и запятой, и реплика в сыром тексте не находилась — Карбон её разбирал, а мы выкидывали.
+// Теперь поиск сквозь теги (плашки — по-прежнему стена), а замена теги сохраняет: </whisper> — перед хвостовыми знаками.
 
 const MODULE = 'repliky';
-const VERSION = '0.2.1';
+const VERSION = '0.3.1';
 const STORE_KEY = 'repliky';
 const STORE_MAX = 150;
 
@@ -171,17 +174,6 @@ function plain(mes) {
     return t.replace(/\n{3,}/g, '\n\n').trim();
 }
 
-/** Тот же текст той же длины, но плашки, теги и картинки забиты нулями — чтобы искать реплики только в прозе. */
-function mask(mes) {
-    const z = (x) => '\u0000'.repeat(x.length);
-    let t = String(mes || '');
-    t = t.replace(new RegExp(`<(${BLOCK_TAGS})\\b[\\s\\S]*?<\\/\\1>`, 'gi'), z);
-    t = t.replace(/<div\b[^>]*data-gc[\s\S]*?<\/div>/gi, z);
-    t = t.replace(/<!--[\s\S]*?-->/g, z);
-    t = t.replace(/<[^>]+>/g, z);
-    return t;
-}
-
 const cleanLine = (t) => String(t ?? '').replace(/^[\s—–\-«"„“]+/, '').replace(/[»"”\s]+$/, '').trim();
 const mdStrip = (t) => String(t ?? '').replace(/\*\*|__|~~|[*_`]/g, '');
 const normWs = (t) => String(t ?? '').replace(/[\s ]+/g, ' ').trim();
@@ -198,25 +190,112 @@ function countBefore(hay, needle, pos) {
     return c;
 }
 
-/** Найти реплику в сыром тексте: сначала точно, потом без учёта пробелов. → {pos, text} */
-function locate(mes, needle, from = 0) {
-    if (!needle) return null;
-    let pos = mes.indexOf(needle, from);
-    if (pos < 0 && from > 0) pos = mes.indexOf(needle);
-    if (pos >= 0) return { pos, text: needle };
-    const re = new RegExp(escRe(normWs(needle)).replace(/ /g, '[\\s\\u00a0]+'), 'g');
-    re.lastIndex = from;
-    let m = re.exec(mes);
-    if (!m && from > 0) { re.lastIndex = 0; m = re.exec(mes); }
-    return m ? { pos: m.index, text: m[0] } : null;
+/** 0.3.1: проза для поиска реплик — сквозь теги. s — текст без тегов (плашки, комментарии и картинки — стена \u0001,
+ *  <br> — перевод строки), at[k] — где k-й символ s стоит в сыром тексте. */
+function prose(mes) {
+    const t = String(mes || '');
+    const wall = (x) => '\u0001'.repeat(x.length);
+    let r = t.replace(new RegExp(`<(${BLOCK_TAGS})\\b[\\s\\S]*?<\\/\\1>`, 'gi'), wall);
+    r = r.replace(/<div\b[^>]*data-gc[\s\S]*?<\/div>/gi, wall);
+    r = r.replace(/<!--[\s\S]*?-->/g, wall);
+    r = r.replace(/<img\b[^>]*>/gi, wall);
+    r = r.replace(/<br\b[^>]*>/gi, (x) => '\n' + '\u0000'.repeat(x.length - 1));
+    r = r.replace(/<[^>]+>/g, (x) => '\u0000'.repeat(x.length));
+    let str = '';
+    const at = [];
+    for (let k = 0; k < r.length; k++) { if (r[k] === '\u0000') continue; str += r[k]; at.push(k); }
+    return { s: str, at };
+}
+/** Первый символ s, что стоит в сыром тексте не раньше raw. */
+function rawToS(P, raw) {
+    let lo = 0, hi = P.at.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (P.at[mid] < raw) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+/** Кусок s [k, k+n) в сыром тексте: от первого символа до последнего, теги внутри — его. */
+function spanOf(P, k, n) {
+    const pos = P.at[k];
+    return { pos, len: P.at[k + n - 1] + 1 - pos, k };
 }
 
-/** Где реплика сейчас: по сохранённой позиции, по номеру вхождения, по первому вхождению. */
+/** Найти реплику: сначала точно, потом без учёта пробелов. from — в сыром тексте. → {pos, len, k, text} */
+function locate(P, needle, from = 0) {
+    if (!needle) return null;
+    const f = rawToS(P, from);
+    let k = P.s.indexOf(needle, f);
+    if (k < 0 && f > 0) k = P.s.indexOf(needle);
+    let n = needle.length;
+    if (k < 0) {
+        const re = new RegExp(escRe(normWs(needle)).replace(/ /g, '[\\s\\u00a0]+'), 'g');
+        re.lastIndex = f;
+        let m = re.exec(P.s);
+        if (!m && f > 0) { re.lastIndex = 0; m = re.exec(P.s); }
+        if (!m) return null;
+        k = m.index;
+        n = m[0].length;
+    }
+    return { ...spanOf(P, k, n), text: P.s.slice(k, k + n) };
+}
+
+/** Где реплика сейчас: по сохранённой позиции, по номеру вхождения, по первому вхождению. → {pos, len, k} | null */
 function findItem(mes, it) {
-    const t = mask(mes);
-    if (Number.isInteger(it.pos) && t.substr(it.pos, it.cur.length) === it.cur) return it.pos;
-    const p = nthIndex(t, it.cur, it.occ || 0);
-    return p >= 0 ? p : t.indexOf(it.cur);
+    const P = prose(mes);
+    if (!it?.cur) return null;
+    if (Number.isInteger(it.pos)) {
+        const k = rawToS(P, it.pos);
+        if (P.at[k] === it.pos && P.s.substr(k, it.cur.length) === it.cur) return spanOf(P, k, it.cur.length);
+    }
+    let k = nthIndex(P.s, it.cur, it.occ || 0);
+    if (k < 0) k = P.s.indexOf(it.cur);
+    return k >= 0 ? spanOf(P, k, it.cur.length) : null;
+}
+
+/** 0.3.1: новый текст на место куска сырого текста — с его тегами. Одиночный закрывающий у конца («…вовремя</whisper>,»)
+ *  встаёт перед хвостовыми знаками нового текста; прочие одиночные — на ту же долю текста, к началу слова; парные внутри
+ *  (выделенное слово) уходят вместе со старыми словами — кроме шёпота/мысли Life, что тянется до конца реплики. */
+const TAIL = /[\s.,!?…:;»"”'’)\]—–-]*$/;
+const LIFE_TAGS = /^(whisper|thought|memory)$/;
+function keepTags(rawSpan, next) {
+    const tags = [];
+    let text = '', last = 0, m;
+    const re = /<[^>]+>/g;
+    while ((m = re.exec(rawSpan))) { text += rawSpan.slice(last, m.index); tags.push({ tag: m[0], at: text.length }); last = m.index + m[0].length; }
+    text += rawSpan.slice(last);
+    if (!tags.length) return next;
+    const nameOf = (t) => (t.match(/^<\/?\s*([a-z][\w-]*)/i) || [])[1]?.toLowerCase() || '';
+    const closing = (t) => /^<\//.test(t);
+    const lone = (t) => /\/>$/.test(t) || /^<(br|img|hr|wbr)\b/i.test(t);
+    const mate = new Map();
+    const stack = [];
+    tags.forEach((x, k) => {
+        if (lone(x.tag)) return;
+        if (!closing(x.tag)) { stack.push(k); return; }
+        for (let j = stack.length - 1; j >= 0; j--) if (nameOf(tags[stack[j]].tag) === nameOf(x.tag)) { mate.set(stack[j], k); mate.set(k, stack[j]); stack.splice(j, 1); break; }
+    });
+    const core = text.length - text.match(TAIL)[0].length;
+    const coreN = next.length - next.match(TAIL)[0].length;
+    // к началу ближайшего слова
+    const snap = (p) => {
+        p = Math.max(0, Math.min(coreN, p));
+        const start = (q) => q <= 0 || (/[\s(«"„“—–-]/.test(next[q - 1]) && !/\s/.test(next[q] || ' '));
+        for (let d = 0; d <= coreN; d++) { if (p - d >= 0 && start(p - d)) return p - d; if (p + d <= coreN && start(p + d)) return p + d; }
+        return p;
+    };
+    const place = [];
+    tags.forEach((x, k) => {
+        if (mate.has(k)) {
+            const o = mate.get(k);
+            const close = k > o ? k : o;
+            // пара внутри реплики (выделенное слово) — со старыми словами; шёпот/мысль Life до конца реплики — остаётся
+            if (tags[close].at < core || !LIFE_TAGS.test(nameOf(x.tag))) return;
+        }
+        const at = x.at >= core ? coreN + Math.min(x.at - core, next.length - coreN) : snap(Math.round(x.at / Math.max(1, core) * coreN));
+        place.push({ at, tag: x.tag, k });
+    });
+    place.sort((a, b) => a.at - b.at || a.k - b.k);
+    let out = '', p = 0;
+    for (const x of place) { out += next.slice(p, x.at) + x.tag; p = x.at; }
+    return out + next.slice(p);
 }
 
 function properNames() {
@@ -541,14 +620,14 @@ function validate(mes, lines, c, list = null) {
     const items = [];
     const taken = [];
     let cursor = 0;
-    const text = mask(mes);
+    const P = prose(mes);
     for (const ln of Array.isArray(lines) ? lines : []) {
         const orig = cleanLine(ln?.orig);
         if (!orig || orig.length < 2) continue;
         if (!whoOk(ln?.who, list)) continue;
-        const hit = locate(text, orig, cursor);
+        const hit = locate(P, orig, cursor);
         if (!hit) continue;
-        const end = hit.pos + hit.text.length;
+        const end = hit.pos + hit.len;
         if (taken.some(([a, b]) => hit.pos < b && end > a)) continue;
         const seen = new Set([normWs(hit.text).toLowerCase()]);
         // просили только «без сиропа», а модель сложила их в alts — это они и есть
@@ -559,7 +638,7 @@ function validate(mes, lines, c, list = null) {
         taken.push([hit.pos, end]);
         cursor = end;
         const owner = list ? targetOf(ln?.who, list) : null;
-        items.push({ who: owner?.name || String(ln?.who || '').trim(), does: String(ln?.does || '').trim(), orig: hit.text, cur: hit.text, pos: hit.pos, occ: countBefore(text, hit.text, hit.pos), alts, dry });
+        items.push({ who: owner?.name || String(ln?.who || '').trim(), does: String(ln?.does || '').trim(), orig: hit.text, cur: hit.text, pos: hit.pos, occ: countBefore(P.s, hit.text, hit.k), alts, dry });
     }
     return items.sort((a, b) => a.pos - b.pos);
 }
@@ -598,13 +677,16 @@ async function apply(i, idx, text, { dom = null } = {}) {
     const rec = recOf(i);
     const it = rec?.items?.[idx];
     if (!m || !it) return false;
-    const pos = findItem(m.mes, it);
-    if (pos < 0) { toast('warning', 'Реплику в сообщении уже поправили руками — не нашла её'); return false; }
+    const hit = findItem(m.mes, it);
+    if (!hit) { toast('warning', 'Реплику в сообщении уже поправили руками — не нашла её'); return false; }
+    const pos = hit.pos;
     const next = text === it.orig ? it.orig : fit(it.orig, text);
     if (!next || next === it.cur) return true;
     const oldMes = m.mes;
-    const delta = next.length - it.cur.length;
-    m.mes = oldMes.slice(0, pos) + next + oldMes.slice(pos + it.cur.length);
+    // 0.3.1: теги внутри реплики (шёпот Life и т. п.) остаются на месте
+    const repl = keepTags(oldMes.slice(pos, pos + hit.len), next);
+    const delta = repl.length - hit.len;
+    m.mes = oldMes.slice(0, pos) + repl + oldMes.slice(pos + hit.len);
     const sw = m.swipe_id ?? 0;
     if (Array.isArray(m.swipes) && m.swipes[sw] !== undefined) m.swipes[sw] = m.mes;
     // свой ключ хранилища не меняется (время + свайп), позиции остальных реплик сдвигаем
@@ -612,17 +694,22 @@ async function apply(i, idx, text, { dom = null } = {}) {
         if (k === idx) continue;
         if (Number.isInteger(o.pos) && o.pos > pos) o.pos += delta;
     }
-    const t = mask(m.mes);
-    for (const [k, o] of rec.items.entries()) if (k !== idx && Number.isInteger(o.pos) && t.substr(o.pos, o.cur.length) === o.cur) o.occ = countBefore(t, o.cur, o.pos);
+    const P = prose(m.mes);
+    for (const [k, o] of rec.items.entries()) {
+        if (k === idx || !Number.isInteger(o.pos)) continue;
+        const ok = rawToS(P, o.pos);
+        if (P.at[ok] === o.pos && P.s.substr(ok, o.cur.length) === o.cur) o.occ = countBefore(P.s, o.cur, ok);
+    }
     it.cur = next;
     it.pos = pos;
-    it.occ = countBefore(t, next, pos);
+    it.occ = countBefore(P.s, next, rawToS(P, pos));
     // Life держит свои записи по тексту сообщения — переносим
     try { globalThis.LifeBridge?.api?.rekeyMessage?.(i, oldMes); } catch { /* */ }
     saveMeta();
     try { await c.saveChat(); } catch (e) { console.warn('[Реплики] сохранение', e); }
     const span = dom || document.querySelector(`#chat .mes[mesid="${i}"] .rp-line[data-rp-i="${idx}"]`);
-    if (span && span.isConnected && !span.dataset.loose) {
+    // внутри реплики свои элементы (шёпот Life) — пусть таверна перерисует пост целиком, тогда они на месте
+    if (span && span.isConnected && !span.dataset.loose && !span.querySelector('*')) {
         span.textContent = mdStrip(next);
         span.classList.toggle('changed', next !== it.orig);
         const badge = span.closest('.mes_text')?.querySelector(`.rp-badge[data-rp-i="${idx}"]`);
@@ -764,7 +851,7 @@ function paint(i) {
         unwrapAll(text);
         let from = 0;
         items.forEach((it, idx) => {
-            if (findItem(m.mes, it) < 0) return;
+            if (!findItem(m.mes, it)) return;
             const end = wrap(text, it.cur, from, { 'data-rp-key': key, 'data-rp-i': String(idx) });
             if (end >= 0) from = end;
         });
