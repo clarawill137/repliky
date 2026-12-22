@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "Дарья + Claude",
-    "version": "0.3.1",
+    "version": "0.4.0",
     "homePage": "https://github.com/clarawill137/repliky",
     "auto_update": false
 }

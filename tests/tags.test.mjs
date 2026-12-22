@@ -10,10 +10,11 @@ const grab = (name) => {
   for (; j < src.length; j++) { if (src[j] === '{') d++; else if (src[j] === '}') { d--; if (!d) break; } }
   return src.slice(i, j + 1);
 };
-const names = ['LIFE_TAGS', 'BLOCK_TAGS', 'plain', 'cleanLine', 'mdStrip', 'normWs', 'escRe', 'nthIndex', 'countBefore', 'prose', 'rawToS', 'spanOf', 'locate', 'findItem', 'TAIL', 'keepTags', 'takeAlts', 'validate'];
+const names = ['LIFE_TAGS', 'BLOCK_TAGS', 'gcDivs', 'plain', 'cleanLine', 'mdStrip', 'normWs', 'escRe', 'nthIndex', 'countBefore', 'prose', 'rawToS', 'spanOf', 'locate', 'findItem', 'TAIL', 'keepTags', 'takeAlts', 'rawFrom', 'validate', 'sameAs', 'inPost', 'keyOf', 'KEEP_POSTS', 'trimStore'];
 const code = names.map(grab).join('\n') + '\nreturn { ' + names.join(', ') + ' };';
 const whoOk = () => true, targetOf = () => null;
-const R = new Function('whoOk', 'targetOf', code)(whoOk, targetOf);
+const env = { chat: [], store: {} };
+const R = new Function('whoOk', 'targetOf', 'chat', 'store', code)(whoOk, targetOf, () => env.chat, () => env.store);
 let fails = 0;
 const ok = (c, msg) => { console.log(`${c ? '✓' : '✗'} ${msg}`); if (!c) fails++; };
 
@@ -70,5 +71,28 @@ ok(!!R.locate(R.prose(s3), 'Один два,'), '<br> — как перевод 
 // старые записи (pos по сырому тексту) находятся как раньше
 const s4 = '— Привет, — сказал он. — Как дела?';
 ok(R.findItem(s4, { cur: 'Как дела?', pos: s4.indexOf('Как дела?'), occ: 0 })?.pos === s4.indexOf('Как дела?'), 'старая запись без тегов — по той же позиции');
-console.log(fails ? `упало: ${fails}` : 'Реплики 0.3.1: всё зелёное');
+// 0.4: шапка GC со вложенными <div> — целиком, проза после неё — вся; незакрытая плашка пост не съедает
+const top = '<div data-gc="top" style="x"><div>🕰 18:40 · <b>кухня</b></div><div>❄ снег</div></div>\n<div data-gc="scene"><div>В сцене</div></div>\n— Ешь, — сказал он.';
+ok(R.plain(top) === '— Ешь, — сказал он.', `шапка вырезана целиком: ${JSON.stringify(R.plain(top))}`);
+ok(R.plain('<div data-gc="top"><div>обрыв\n— Ешь.').includes('— Ешь.'), 'незакрытая плашка не съела реплику');
+ok(R.locate(R.prose(top), 'Ешь,').pos === top.indexOf('Ешь,'), 'место реплики после шапки — точное');
+// 0.4: только те, кто есть в посте
+const cast = [{ name: 'Bucky Barnes', aliases: ['Bucky Barnes', 'Баки'] }, { name: 'Тони Старк', aliases: ['Тони Старк', 'Тони'] }, { name: 'Sam Wilson', aliases: ['Sam Wilson', 'Сэм'] }];
+ok(R.inPost('— Ешь, — сказал он. Тони хмыкнул.', cast, 'Bucky Barnes').map(x => x.name).join() === 'Bucky Barnes,Тони Старк', 'автор и названный, без Сэма');
+ok(R.inPost('— Ешь. Земо поднял бровь.', [...cast, { name: 'Гельмут Земо', aliases: ['Гельмут Земо', 'Гельмут'] }], 'Bucky Barnes').map(x => x.name).join() === 'Bucky Barnes,Гельмут Земо', 'по фамилии из карточки');
+ok(R.inPost('— Ешь.', cast, 'Рассказчик').length === 3, 'никого не узнали — все');
+// 0.4: записи — у последних ответов; у последнего — всех его вариантов
+env.chat = Array.from({ length: 140 }, (_, i) => ({ is_user: i % 2 === 0, send_date: `d${i}`, swipe_id: 0, swipe_info: [{ send_date: `d${i}` }], mes: 'x' }));
+env.chat[139] = { is_user: false, send_date: 'b2', swipe_id: 2, swipe_info: [{ send_date: 'b0' }, { send_date: 'b1' }, { send_date: 'b2' }], mes: 'x' };
+env.store = Object.fromEntries([...env.chat.filter(m => !m.is_user).map(m => `${m.send_date}|${m.swipe_id}`), 'b0|0', 'b1|1', 'd137|3', 'сирота|0'].map(k => [k, { items: [] }]));
+const gone = R.trimStore();
+ok(Object.keys(env.store).length === R.KEEP_POSTS + 2 && env.store['b0|0'] && env.store['b1|1'] && env.store['b2|2'] && !env.store['d137|3'] && !env.store['сирота|0'], `осталось ${Object.keys(env.store).length}, убрано ${gone}`);
+env.chat = []; env.store = { 'b2|2': {} };
+ok(R.trimStore() === 0 && env.store['b2|2'], 'чат ещё не загружен — ничего не трогает');
+// 0.4: разбор только новой части — реплика, что есть и в старой, берётся в новой
+const long = `— Ладно, — сказал он.\n\n${'Он молчал и смотрел на снег. '.repeat(20)}\n\n— Ладно, — сказал он ещё раз.`;
+const from = R.rawFrom(long, R.plain(long).length - 60);
+ok(R.validate(long, [{ who: 'Баки', orig: 'Ладно,', alts: ['Хорошо,'] }], { tone: 3, dry: 0 }, null, from)[0].pos === long.lastIndexOf('Ладно,'), 'новая часть: реплика найдена в ней');
+
+console.log(fails ? `упало: ${fails}` : 'Реплики 0.4.0: всё зелёное');
 process.exit(fails ? 1 : 0);

@@ -7,11 +7,15 @@
 // 0.3.1: реплики «микротекстом» (Life: — <whisper>Не здесь</whisper>, — шепнул он) — тоже с вариантами. Раньше закрывающий
 // тег стоял между словами и запятой, и реплика в сыром тексте не находилась — Карбон её разбирал, а мы выкидывали.
 // Теперь поиск сквозь теги (плашки — по-прежнему стена), а замена теги сохраняет: </whisper> — перед хвостовыми знаками.
+// 0.4 (22.12): 1) записи не копятся — варианты живут у последних постов, у сыгранных вариантов ответа их нет (в её чате
+// было 2 МБ, и они ехали на сервер с каждым сохранением); 2) модели — карточки и голоса только тех, кто есть в посте, а не
+// всей группы; 3) пост дописали («⤓ продолжить» Life, обрыв связи) — разбирается только новая часть; 4) шапка GC со
+// вложенными <div> вырезается целиком.
 
 const MODULE = 'repliky';
-const VERSION = '0.3.1';
+const VERSION = '0.4.0';
 const STORE_KEY = 'repliky';
-const STORE_MAX = 150;
+const KEEP_POSTS = 40;   // у скольких последних ответов хранить варианты (у прошлых — только показанного свайпа)
 
 const DEFAULTS = {
     enabled: true,
@@ -152,22 +156,50 @@ function store() {
 function keyOf(m, i) { return `${m?.send_date || `#${i}`}|${m?.swipe_id ?? 0}`; }
 function recOf(i) { const m = chat()[i]; return m ? store()[keyOf(m, i)] || null : null; }
 function saveMeta() { try { ctx().saveMetadataDebounced?.(); } catch { /* */ } }
+/** Оставить записи последних KEEP_POSTS ответов (у самого последнего — всех его свайпов: их ещё листают). → сколько убрано */
 function trimStore() {
-    const st = store();
-    const keys = Object.keys(st);
-    if (keys.length <= STORE_MAX) return;
-    keys.sort((a, b) => (st[a]?.at || 0) - (st[b]?.at || 0)).slice(0, keys.length - STORE_MAX).forEach(k => delete st[k]);
+    const st = store(), a = chat();
+    if (a.length < 2) return 0;                      // чат ещё грузится — не судить
+    const keep = new Set();
+    let n = 0;
+    for (let i = a.length - 1; i >= 0 && n < KEEP_POSTS; i--) {
+        const m = a[i];
+        if (!m || m.is_user || m.is_system) continue;
+        n++;
+        keep.add(keyOf(m, i));
+        if (n === 1 && Array.isArray(m.swipe_info)) m.swipe_info.forEach((x, k) => keep.add(`${x?.send_date || `#${i}`}|${k}`));
+    }
+    let gone = 0;
+    for (const k of Object.keys(st)) if (!keep.has(k)) { delete st[k]; gone++; }
+    return gone;
 }
 
 // ───────────── текст ─────────────
 
 const BLOCK_TAGS = 'think|thinking|details|art|diary|matrix|preg|compass|horae|horaeevent|hud|tracker|style|script|summary';
 
+/** Плашки пресета <div data-gc…> целиком, со вложенными <div> (простой поиск обрывался на первом </div>, и в «прозу»
+ *  попадали погода и подписи шапки). to(кусок) — чем заменить. */
+function gcDivs(t, to) {
+    const open = /<div\b[^>]*data-gc[^>]*>/gi;
+    let out = '', last = 0, m;
+    while ((m = open.exec(t))) {
+        const re = /<(\/?)div\b[^>]*>/gi;
+        re.lastIndex = m.index;
+        let d = 0, x, end = -1;
+        while ((x = re.exec(t))) { d += x[1] ? -1 : 1; if (!d) { end = re.lastIndex; break; } }
+        if (end < 0) break;                          // не закрыта — не трогать, чтобы не съесть пост
+        out += t.slice(last, m.index) + to(t.slice(m.index, end));
+        last = open.lastIndex = end;
+    }
+    return out + t.slice(last);
+}
+
 /** Пост без плашек, тегов и картинок — проза остаётся символ в символ. */
 function plain(mes) {
     let t = String(mes || '');
     t = t.replace(new RegExp(`<(${BLOCK_TAGS})\\b[\\s\\S]*?<\\/\\1>`, 'gi'), '\n');
-    t = t.replace(/<div\b[^>]*data-gc[\s\S]*?<\/div>/gi, '\n');
+    t = gcDivs(t, () => '\n');
     t = t.replace(/<!--[\s\S]*?-->/g, '');
     t = t.replace(/<img\b[^>]*>/gi, '');
     t = t.replace(/<[^>]+>/g, '');
@@ -196,7 +228,7 @@ function prose(mes) {
     const t = String(mes || '');
     const wall = (x) => '\u0001'.repeat(x.length);
     let r = t.replace(new RegExp(`<(${BLOCK_TAGS})\\b[\\s\\S]*?<\\/\\1>`, 'gi'), wall);
-    r = r.replace(/<div\b[^>]*data-gc[\s\S]*?<\/div>/gi, wall);
+    r = gcDivs(r, wall);
     r = r.replace(/<!--[\s\S]*?-->/g, wall);
     r = r.replace(/<img\b[^>]*>/gi, wall);
     r = r.replace(/<br\b[^>]*>/gi, (x) => '\n' + '\u0000'.repeat(x.length - 1));
@@ -543,16 +575,36 @@ function postMentions(mes, list, author) {
     return list.some(t => t.aliases.some(a => a.length > 2 && low.includes(a.toLowerCase())));
 }
 
-async function run(i, { manual = false } = {}) {
+/** Кто из выбранных есть в этом посте: автор и названные — по прозвищам, по фамилии из карточки («Земо») и по словарю имён
+ *  Life. Никого — все (лучше лишний, чем пропустить). */
+function inPost(mes, list, author) {
+    const text = plain(mes), low = text.toLowerCase();
+    let seen = [];
+    try { seen = globalThis.LifeFaces?.inText?.(text) || []; } catch { /* без Life */ }
+    const got = list.filter(t => t.name === author
+        || [...t.aliases, ...t.name.split(/\s+/)].some(a => a.length > 2 && low.includes(a.toLowerCase()))
+        || (Array.isArray(seen) && seen.some(n => sameAs(n, t))));
+    return got.length ? got : list;
+}
+
+/** Ответ ещё дописывает сервер (Веб-патч 1.1 — связь оборвалась): разбирать обрывок рано. */
+const unfinished = () => { try { return !!globalThis.WebPatch?.pending?.(); } catch { return false; } };
+
+async function run(i, { manual = false, tail = false } = {}) {
     const s = settings();
     if (!s.enabled && !manual) return;
     const m0 = chat()[i];
     if (!eligible(m0)) { if (manual) toast('info', 'В этом сообщении нечего разбирать'); return; }
     const key = keyOf(m0, i);
     if (busy.get(key) === 'run') return;
-    const list = targets();
-    if (!list.length) { if (manual) toast('info', 'Не выбран ни один персонаж: Расширения → Реплики'); return; }
-    if (!manual && !postMentions(m0.mes, list, m0.name)) return;
+    const every = targets();
+    if (!every.length) { if (manual) toast('info', 'Не выбран ни один персонаж: Расширения → Реплики'); return; }
+    if (!manual && !postMentions(m0.mes, every, m0.name)) return;
+    const list = inPost(m0.mes, every, m0.name);
+    // пост дописали — старые реплики уже разобраны, нужна только новая часть (с хвостиком прежней — чтобы было видно, кто говорит)
+    const old = tail ? recOf(i) : null;
+    const body = plain(m0.mes);
+    const part = old?.len ? body.slice(Math.max(0, old.len - 300)) : body;
     const cid = chatId();
     busy.set(key, 'run');
     paintSoon(i, 0);
@@ -561,14 +613,16 @@ async function run(i, { manual = false } = {}) {
         const manner = mannerOf();
         const c = counts(manner, n);
         const sc = sceneOf(i);
-        const user = `ПЕРСОНАЖИ (для них пишем реплики):\n${await charsBlock(list)}\n\nНЕДАВНЕЕ (контекст, не править):\n${recentBlock(i, Number(s.ctxMsgs) || 6) || '—'}\n\nПОСТ (ищи реплики здесь):\n${plain(m0.mes)}`;
+        const user = `ПЕРСОНАЖИ (для них пишем реплики):\n${await charsBlock(list)}\n\nНЕДАВНЕЕ (контекст, не править):\n${recentBlock(i, Number(s.ctxMsgs) || 6) || '—'}\n\nПОСТ${old ? ' (его новая часть)' : ''} (ищи реплики здесь):\n${part}`;
         const raw = await ask([{ role: 'system', content: sysAll(list, sc, c) }, { role: 'user', content: user }]);
         if (chatId() !== cid) return;
         const json = parseJson(raw);
         const m = chat()[i];
         if (!m || keyOf(m, i) !== key) return;
-        const items = validate(m.mes, json?.lines || [], c, list);
-        store()[key] = { at: Date.now(), items, manner, scene: String(sc?.label || '') };
+        let items = validate(m.mes, json?.lines || [], c, list, old ? rawFrom(m.mes, old.len - 300) : 0);
+        const was = old ? recOf(i)?.items || [] : [];
+        if (was.length) items = [...was, ...items.filter(x => !was.some(y => (findItem(m.mes, y)?.pos ?? y.pos) === x.pos))].sort((a, b) => a.pos - b.pos);
+        store()[key] = { at: Date.now(), items, manner, scene: String(sc?.label || ''), len: plain(m.mes).length };
         trimStore();
         saveMeta();
         busy.delete(key);
@@ -616,10 +670,16 @@ function takeAlts(arr, seen, max) {
     return out;
 }
 
-function validate(mes, lines, c, list = null) {
+/** Место в сыром тексте, где у прозы начинается n-й знак (примерно: проза режет переводы строк). */
+function rawFrom(mes, n) {
+    const P = prose(mes);
+    return n > 0 && P.at.length ? P.at[Math.min(P.at.length - 1, Math.max(0, n))] : 0;
+}
+
+function validate(mes, lines, c, list = null, from = 0) {
     const items = [];
     const taken = [];
-    let cursor = 0;
+    let cursor = from;
     const P = prose(mes);
     for (const ln of Array.isArray(lines) ? lines : []) {
         const orig = cleanLine(ln?.orig);
@@ -763,33 +823,34 @@ function textMap(root) {
     return { str, map, lstr, lmap };
 }
 
-/** Обернуть реплику пунктиром. Сначала ищем текст как есть, не нашли — по одним буквам. → конец в «точной» строке или -1 */
-function wrap(root, needle, from, attrs) {
-    const { str, map, lstr, lmap } = textMap(root);
-    const inLine = (node) => !!node.parentElement?.closest('.rp-line');
-    let r = null;
+/**
+ * Где в тексте реплика: сначала как есть, не нашли — по одним буквам. tm — textMap поста, taken — уже найденные куски.
+ * → { a, b: [узел, место] начала и последней буквы, s, end — в «точной» строке, loose } или null.
+ */
+function findIn(tm, needle, from, taken) {
+    const { str, map, lstr, lmap } = tm;
+    const free = (s, e) => !taken.some(t => s < t.end && e > t.s);
     const q = normWs(mdStrip(needle));
     if (q) {
         for (const start of [from, 0]) {
             let p = str.indexOf(q, start);
-            while (p >= 0 && (inLine(map[p][0]) || inLine(map[p + q.length - 1][0]))) p = str.indexOf(q, p + 1);
-            if (p >= 0) { r = { a: map[p], b: map[p + q.length - 1], end: p + q.length, loose: false }; break; }
+            while (p >= 0 && !free(p, p + q.length)) p = str.indexOf(q, p + 1);
+            if (p >= 0) return { a: map[p], b: map[p + q.length - 1], s: p, end: p + q.length, loose: false };
         }
     }
-    if (!r) {
-        const lq = loose(needle);
-        if (lq.length >= 2) {
-            const l0 = Math.max(0, lmap.findIndex(x => x[2] >= from));
-            const okAt = (p) => (p === 0 || lstr[p - 1] === ' ') && (p + lq.length >= lstr.length || lstr[p + lq.length] === ' ')
-                && !inLine(lmap[p][0]) && !inLine(lmap[p + lq.length - 1][0]);
-            for (const start of [l0, 0]) {
-                let p = lstr.indexOf(lq, start);
-                while (p >= 0 && !okAt(p)) p = lstr.indexOf(lq, p + 1);
-                if (p >= 0) { const b = lmap[p + lq.length - 1]; r = { a: lmap[p], b, end: b[2] + 1, loose: true }; break; }
-            }
-        }
+    const lq = loose(needle);
+    if (lq.length < 2) return null;
+    const l0 = Math.max(0, lmap.findIndex(x => x[2] >= from));
+    const okAt = (p) => (p === 0 || lstr[p - 1] === ' ') && (p + lq.length >= lstr.length || lstr[p + lq.length] === ' ') && free(lmap[p][2], lmap[p + lq.length - 1][2] + 1);
+    for (const start of [l0, 0]) {
+        let p = lstr.indexOf(lq, start);
+        while (p >= 0 && !okAt(p)) p = lstr.indexOf(lq, p + 1);
+        if (p >= 0) { const b = lmap[p + lq.length - 1]; return { a: lmap[p], b, s: lmap[p][2], end: b[2] + 1, loose: true }; }
     }
-    if (!r) return -1;
+    return null;
+}
+/** Обернуть найденное пунктиром. */
+function wrap(r, attrs) {
     const range = document.createRange();
     range.setStart(r.a[0], r.a[1]);
     range.setEnd(r.b[0], r.b[1] + 1);
@@ -797,8 +858,7 @@ function wrap(root, needle, from, attrs) {
     span.className = 'rp-line';
     for (const [k, v] of Object.entries(attrs)) span.setAttribute(k, v);
     if (r.loose) span.dataset.loose = '1';
-    try { span.appendChild(range.extractContents()); range.insertNode(span); } catch (e) { console.warn('[Реплики] обёртка', e); return -1; }
-    return r.end;
+    try { span.appendChild(range.extractContents()); range.insertNode(span); } catch (e) { console.warn('[Реплики] обёртка', e); }
 }
 
 const BADGE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8h12l-3.5-3.5M18 16H6l3.5 3.5"/></svg>';
@@ -849,12 +909,16 @@ function paint(i) {
         && have.every(sp => sp.dataset.rpKey === key && loose(sp.textContent) === loose(items[Number(sp.dataset.rpI)]?.cur || ''));
     if (!ok) {
         unwrapAll(text);
+        // 0.4: карта текста — одна на пост (раньше строилась заново на каждую реплику): сперва найти все, потом обернуть
+        // с конца — места впереди от этого не съезжают
+        const tm = items.length ? textMap(text) : null;
+        const hits = [];
         let from = 0;
         items.forEach((it, idx) => {
-            if (!findItem(m.mes, it)) return;
-            const end = wrap(text, it.cur, from, { 'data-rp-key': key, 'data-rp-i': String(idx) });
-            if (end >= 0) from = end;
+            const r = findItem(m.mes, it) ? findIn(tm, it.cur, from, hits) : null;
+            if (r) { hits.push({ ...r, idx }); from = r.end; }
         });
+        hits.sort((x, y) => y.s - x.s).forEach(h => wrap(h, { 'data-rp-key': key, 'data-rp-i': String(h.idx) }));
         text.querySelectorAll('.rp-line').forEach(sp => {
             const it = items[Number(sp.dataset.rpI)];
             if (!it) return;
@@ -1214,14 +1278,31 @@ jQuery(async () => {
         const s = settings();
         if (!s.enabled || !s.auto || type === 'impersonate' || i !== lastAiIndex()) return;
         const m = chat()[i];
-        if (!eligible(m) || recOf(i) || busy.has(keyOf(m, i))) return;
-        setTimeout(() => { if (i === lastAiIndex() && !recOf(i)) run(i); }, 1500);
+        if (!eligible(m) || recOf(i) || busy.has(keyOf(m, i)) || unfinished()) return;
+        setTimeout(() => { if (chat()[i] === m && i === lastAiIndex() && !recOf(i)) run(i); }, 1500);
+    };
+    // пост стал заметно длиннее, чем при разборе (дописали) — разобрать новую часть; правки фраз сюда не попадают
+    let growTimer = null;
+    const grown = (id) => {
+        const i = Number(id), s = settings();
+        clearTimeout(growTimer);
+        if (!Number.isFinite(i) || !s.enabled || !s.auto) return;
+        const m = chat()[i];
+        growTimer = setTimeout(() => {
+            if (chat()[i] !== m || i !== lastAiIndex() || !eligible(m) || unfinished() || busy.get(keyOf(m, i)) === 'run') return;
+            const rec = recOf(i);
+            if (rec?.len && plain(m.mes).length > rec.len + 500) run(i, { tail: true });
+        }, 4000);
     };
     if (E.CHARACTER_MESSAGE_RENDERED) eventSource.on(E.CHARACTER_MESSAGE_RENDERED, onAi);
     else if (E.MESSAGE_RECEIVED) eventSource.on(E.MESSAGE_RECEIVED, onAi);
     for (const ev of [E.MESSAGE_SWIPED, E.MESSAGE_EDITED, E.MESSAGE_UPDATED]) if (ev) eventSource.on(ev, (id) => { const i = Number(id); if (Number.isFinite(i)) { paintSoon(i, 500); paintSoon(i, 1500); } });
+    for (const ev of [E.CHARACTER_MESSAGE_RENDERED, E.MESSAGE_UPDATED]) if (ev) eventSource.on(ev, grown);
     for (const ev of [E.MESSAGE_DELETED, E.MORE_MESSAGES_LOADED, E.USER_MESSAGE_RENDERED]) if (ev) eventSource.on(ev, () => setTimeout(paintAll, 400));
-    if (E.CHAT_CHANGED) eventSource.on(E.CHAT_CHANGED, () => { closeSheet(); busy.clear(); painted.clear(); renderSettings(); setTimeout(paintAll, 700); });
+    if (E.CHAT_CHANGED) eventSource.on(E.CHAT_CHANGED, () => {
+        closeSheet(); busy.clear(); painted.clear(); renderSettings(); setTimeout(paintAll, 700);
+        try { if (trimStore()) console.log('[Реплики] убраны варианты давно сыгранных постов'); } catch (e) { console.warn('[Реплики] чистка', e); }   // запишется со следующим сохранением чата
+    });
     if (E.APP_READY) eventSource.on(E.APP_READY, () => { watchChat(); renderSettings(); paintAll(); });
     setTimeout(paintAll, 1500);
     console.log(`[Реплики] загружены ${VERSION}`);
