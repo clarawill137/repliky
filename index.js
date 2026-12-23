@@ -13,7 +13,7 @@
 // вложенными <div> вырезается целиком.
 
 const MODULE = 'repliky';
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 const STORE_KEY = 'repliky';
 const KEEP_POSTS = 40;   // у скольких последних ответов хранить варианты (у прошлых — только показанного свайпа)
 
@@ -547,10 +547,12 @@ function whyOf(e) {
     const all = [];
     for (let x = e, k = 0; x && k < 6; x = x.cause, k++) { const t = String(x?.message ?? x ?? '').trim(); if (t) all.unshift(t); }
     const raw = all.find(t => !/^API request failed\.?$/i.test(t)) || '';
-    return !raw ? 'провайдер отказал и не сказал почему' : /load failed|failed to fetch|network|connection/i.test(raw) ? 'связь прервалась' : /too many requests|rate.?limit|\b429\b/i.test(raw) ? 'слишком много запросов подряд' : /payment required|insufficient|\b402\b/i.test(raw) ? 'кончились деньги у провайдера' : raw;
+    return !raw ? 'провайдер отказал и не сказал почему' : /load failed|failed to fetch|network|connection/i.test(raw) ? 'связь прервалась' : /too many requests|rate.?limit|\b429\b/i.test(raw) ? 'слишком много запросов подряд' : /in[-_ ]?flight/i.test(raw) ? 'деньги на счёте заняты соседними запросами' : /payment required|insufficient|\b402\b|(?:available|more|add) credits|can only afford/i.test(raw) ? 'на счёте провайдера не хватает денег' : raw;
 }
 /** Само проходит через несколько секунд — стоит повторить. */
 const SOON = /^(?:слишком много запросов|модель перегружена)/;
+/** OpenRouter ещё немного держит деньги под дорогой ответ, который только что дописан, и варианты сразу за ним получали отказ (0.4.2). */
+const HELD = /^деньги на счёте заняты/;
 /** Сколько токенов дать на ответ. Варианты пишутся к каждой реплике, а в длинном посте их под сотню: на прежних 6000 ответ
  *  обрывался посреди JSON, и вариантов не было вовсе — у Астры ни разу (0.4.1). Это потолок, а не расход. */
 function needTokens(part, n) {
@@ -578,9 +580,9 @@ async function ask(messages, tokens = 0) {
             if (!String(text).trim()) throw new Error('пустой ответ (возможно, фильтр модели)');
             return String(text);
         } catch (e) {
-            const why = whyOf(e);
-            if (tries || !SOON.test(why)) throw new Error(why, { cause: e });
-            await sleep(7000 + Math.random() * 6000);
+            const why = whyOf(e), held = HELD.test(why);
+            if (tries > (held ? 1 : 0) || !(held || SOON.test(why))) throw new Error(why, { cause: e });
+            await sleep(held ? 15000 * (tries + 1) : 7000 + Math.random() * 6000);
         } finally { clearTimeout(timer); }
     }
 }
@@ -1207,6 +1209,8 @@ function onChatClick(ev) {
         if (!m) return;
         const key = keyOf(m, i);
         if (busy.get(key) === 'run') return;
+        // этот ответ сейчас переписывается свайпом: под его номером пока старый текст — разбирать нечего (0.4.2)
+        if (document.body.dataset.swiping === 'true' && i === lastAiIndex()) { toast('info', 'Ответ ещё пишется — допишет, и варианты будут к новому'); return; }
         const rec = recOf(i);
         if (rec?.items?.length) return openSheet(i, null);
         busy.delete(key);

@@ -9,7 +9,7 @@ const grab = (name) => {
   for (; j < src.length; j++) { if (src[j] === '{') d++; else if (src[j] === '}') { d--; if (!d) break; } }
   return src.slice(i, j + 1);
 };
-const names = ['LIFE_TAGS', 'BLOCK_TAGS', 'gcDivs', 'plain', 'whyOf', 'SOON', 'needTokens', 'endOf'];
+const names = ['LIFE_TAGS', 'BLOCK_TAGS', 'gcDivs', 'plain', 'whyOf', 'SOON', 'HELD', 'needTokens', 'endOf'];
 const CODE = names.map(grab).join('\n')
 const R = new Function(CODE + '\n' + src.slice(src.indexOf('function rescue(text) {'), src.indexOf('// ───────────── генерация ─────────────')) + '\nreturn { ' + names.join(', ') + ', parseJson };')();
 let fails = 0;
@@ -35,7 +35,9 @@ const it = { pos: mes.indexOf('Сядь,'), cur: 'Сядь,' };
 ok(R.plain(mes).slice(0, R.endOf(mes, it)).endsWith('— Сядь,') && R.endOf(mes, null) === 0, 'докуда разобрали — по прозе, без плашек');
 
 const wrap = (t, C = Error) => new Error('API request failed', { cause: new C(t) });
-ok(R.whyOf(wrap('Load failed', TypeError)) === 'связь прервалась' && R.whyOf(wrap('Payment Required')) === 'кончились деньги у провайдера' && R.whyOf(wrap('Too Many Requests')) === 'слишком много запросов подряд' && R.whyOf(new Error('API request failed')) === 'провайдер отказал и не сказал почему', 'вместо «API request failed» — причина');
+ok(R.whyOf(wrap('Load failed', TypeError)) === 'связь прервалась' && R.whyOf(wrap('Payment Required')) === 'на счёте провайдера не хватает денег' && R.whyOf(wrap('Too Many Requests')) === 'слишком много запросов подряд' && R.whyOf(new Error('API request failed')) === 'провайдер отказал и не сказал почему', 'вместо «API request failed» — причина');
 ok(R.SOON.test(R.whyOf(wrap('Too Many Requests'))) && !R.SOON.test(R.whyOf(wrap('Payment Required'))), 'сам повторит только то, что проходит само');
+{ const t = ["This request's maximum cost exceeds your available credits. Add credits, or lower max_tokens or prompt size.", 'requires more credits, or fewer max_tokens', 'can only afford 900'].map(x => R.whyOf(wrap(x))), h = R.whyOf(wrap('cannot cover this request given your current in-flight requests. Retry after 20 seconds.'));
+ok(t.every(x => x === 'на счёте провайдера не хватает денег') && !t.some(x => R.SOON.test(x) || R.HELD.test(x)) && R.HELD.test(h) && !R.SOON.test(h), 'не хватает денег и «заняты соседними запросами» — разное: второе пройдёт само', JSON.stringify([t, h])); }
 globalThis.LifeBridge = { api: { whyOf: () => 'из Life' } }; ok(R.whyOf(new Error('x')) === 'из Life', 'есть Life — её словами');
 console.log(fails ? `упало: ${fails}` : 'всё прошло'); process.exit(fails ? 1 : 0);
