@@ -13,7 +13,7 @@
 // вложенными <div> вырезается целиком.
 
 const MODULE = 'repliky';
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 const STORE_KEY = 'repliky';
 const KEEP_POSTS = 40;   // у скольких последних ответов хранить варианты (у прошлых — только показанного свайпа)
 
@@ -540,29 +540,76 @@ function pickProfile() {
     return p || null;
 }
 
-async function ask(messages) {
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+/** Почему не вышло — словами: таверна прячет причину внутрь ошибки, наружу идёт одно «API request failed». */
+function whyOf(e) {
+    try { const w = globalThis.LifeBridge?.api?.whyOf?.(e); if (w) return w; } catch { /* Life старая или её нет */ }
+    const all = [];
+    for (let x = e, k = 0; x && k < 6; x = x.cause, k++) { const t = String(x?.message ?? x ?? '').trim(); if (t) all.unshift(t); }
+    const raw = all.find(t => !/^API request failed\.?$/i.test(t)) || '';
+    return !raw ? 'провайдер отказал и не сказал почему' : /load failed|failed to fetch|network|connection/i.test(raw) ? 'связь прервалась' : /too many requests|rate.?limit|\b429\b/i.test(raw) ? 'слишком много запросов подряд' : /payment required|insufficient|\b402\b/i.test(raw) ? 'кончились деньги у провайдера' : raw;
+}
+/** Само проходит через несколько секунд — стоит повторить. */
+const SOON = /^(?:слишком много запросов|модель перегружена)/;
+/** Сколько токенов дать на ответ. Варианты пишутся к каждой реплике, а в длинном посте их под сотню: на прежних 6000 ответ
+ *  обрывался посреди JSON, и вариантов не было вовсе — у Астры ни разу (0.4.1). Это потолок, а не расход. */
+function needTokens(part, n) {
+    const talk = String(part).split('\n').filter(l => /^\s*[—–-]\s/.test(l)), w = talk.reduce((a, l) => a + l.split(/\s+/).length, 0);
+    return Math.min(24000, Math.round((w * 3.5 * (n + 1) + talk.length * 190) * 0.45) + 1500);
+}
+
+async function ask(messages, tokens = 0) {
     const c = ctx();
     const s = settings();
     if (!c.ConnectionManagerRequestService?.sendRequest) throw new Error('в таверне нет Connection Manager');
     const p = pickProfile();
     if (!p) throw new Error('выбери профиль модели: Расширения → Реплики');
     const override = s.effort ? { reasoning_effort: s.effort } : {};
-    const r = await Promise.race([
-        c.ConnectionManagerRequestService.sendRequest(p.id, messages, Number(s.tokens) || 6000, { stream: false, extractData: true, includePreset: false, includeInstruct: false }, override),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('модель не ответила вовремя')), (Number(s.timeoutSec) || 120) * 1000)),
-    ]);
-    const text = typeof r === 'string' ? r : (r?.content ?? r?.choices?.[0]?.message?.content ?? '');
-    if (!String(text).trim()) throw new Error('пустой ответ (возможно, фильтр модели)');
-    return String(text);
+    const max = Math.max(Number(s.tokens) || 6000, tokens), wait = Math.max(Number(s.timeoutSec) || 120, Math.round(max / 60));
+    for (let tries = 0; ; tries++) {
+        const ac = typeof AbortController === 'function' ? new AbortController() : null;      // не дождались — модель дальше не пишет
+        let timer = null;
+        try {
+            const r = await Promise.race([
+                c.ConnectionManagerRequestService.sendRequest(p.id, messages, max, { stream: false, extractData: true, includePreset: false, includeInstruct: false, ...(ac ? { signal: ac.signal } : {}) }, override),
+                new Promise((_, rej) => { timer = setTimeout(() => { rej(new Error('модель не ответила вовремя')); try { ac?.abort(); } catch { /* */ } }, wait * 1000); }),
+            ]);
+            const text = typeof r === 'string' ? r : (r?.content ?? r?.choices?.[0]?.message?.content ?? '');
+            if (!String(text).trim()) throw new Error('пустой ответ (возможно, фильтр модели)');
+            return String(text);
+        } catch (e) {
+            const why = whyOf(e);
+            if (tries || !SOON.test(why)) throw new Error(why, { cause: e });
+            await sleep(7000 + Math.random() * 6000);
+        } finally { clearTimeout(timer); }
+    }
 }
 
+/** Ответ оборвался посреди JSON (кончились токены): реплики, что дошли целиком, — берём. cut — список не дописан. */
+function rescue(text) {
+    const t = String(text), a = t.indexOf('[', Math.max(0, t.indexOf('"lines"')));
+    if (t.indexOf('"lines"') < 0 || a < 0) return null;
+    const lines = [];
+    for (let k = a + 1, d = 0, from = -1, str = false; k < t.length; k++) {
+        const ch = t[k];
+        if (str) { if (ch === '\\') k++; else if (ch === '"') str = false; continue; }
+        if (ch === '"') str = true;
+        else if (ch === '{') { if (!d++) from = k; }
+        else if (ch === '}') { if (--d === 0 && from >= 0) { try { lines.push(JSON.parse(t.slice(from, k + 1).replace(/,\s*([}\]])/g, '$1'))); } catch { /* кривая — мимо */ } from = -1; } }
+        else if (ch === ']' && d <= 0) return { lines };
+    }
+    return lines.length ? { lines, cut: true } : null;
+}
 function parseJson(text) {
-    let t = String(text).replace(/```(?:json)?/gi, '');
+    const t = String(text).replace(/```(?:json)?/gi, '');
     const a = t.indexOf('{'), b = t.lastIndexOf('}');
-    if (a < 0 || b <= a) throw new Error('в ответе нет JSON');
-    t = t.slice(a, b + 1);
-    try { return JSON.parse(t); } catch { /* */ }
-    return JSON.parse(t.replace(/,\s*([}\]])/g, '$1').replace(/[“”]/g, '"'));
+    if (a < 0 || b <= a) throw new Error(a >= 0 ? 'ответ оборвался на полуслове — прибавь токенов в настройках Реплик' : 'в ответе нет JSON');
+    const x = t.slice(a, b + 1);
+    try { return JSON.parse(x); } catch { /* */ }
+    try { return JSON.parse(x.replace(/,\s*([}\]])/g, '$1').replace(/[“”]/g, '"')); } catch { /* */ }
+    const r = rescue(t);
+    if (r) return r;
+    throw new Error('модель прислала не то, что просили');
 }
 
 // ───────────── генерация ─────────────
@@ -590,7 +637,7 @@ function inPost(mes, list, author) {
 /** Ответ ещё дописывает сервер (Веб-патч 1.1 — связь оборвалась): разбирать обрывок рано. */
 const unfinished = () => { try { return !!globalThis.WebPatch?.pending?.(); } catch { return false; } };
 
-async function run(i, { manual = false, tail = false } = {}) {
+async function run(i, { manual = false, tail = false, round = 1 } = {}) {
     const s = settings();
     if (!s.enabled && !manual) return;
     const m0 = chat()[i];
@@ -606,6 +653,7 @@ async function run(i, { manual = false, tail = false } = {}) {
     const body = plain(m0.mes);
     const part = old?.len ? body.slice(Math.max(0, old.len - 300)) : body;
     const cid = chatId();
+    let left = false;                        // ответ упёрся в лимит — остаток поста следующим заходом
     busy.set(key, 'run');
     paintSoon(i, 0);
     try {
@@ -614,7 +662,7 @@ async function run(i, { manual = false, tail = false } = {}) {
         const c = counts(manner, n);
         const sc = sceneOf(i);
         const user = `ПЕРСОНАЖИ (для них пишем реплики):\n${await charsBlock(list)}\n\nНЕДАВНЕЕ (контекст, не править):\n${recentBlock(i, Number(s.ctxMsgs) || 6) || '—'}\n\nПОСТ${old ? ' (его новая часть)' : ''} (ищи реплики здесь):\n${part}`;
-        const raw = await ask([{ role: 'system', content: sysAll(list, sc, c) }, { role: 'user', content: user }]);
+        const raw = await ask([{ role: 'system', content: sysAll(list, sc, c) }, { role: 'user', content: user }], needTokens(part, n));
         if (chatId() !== cid) return;
         const json = parseJson(raw);
         const m = chat()[i];
@@ -622,20 +670,26 @@ async function run(i, { manual = false, tail = false } = {}) {
         let items = validate(m.mes, json?.lines || [], c, list, old ? rawFrom(m.mes, old.len - 300) : 0);
         const was = old ? recOf(i)?.items || [] : [];
         if (was.length) items = [...was, ...items.filter(x => !was.some(y => (findItem(m.mes, y)?.pos ?? y.pos) === x.pos))].sort((a, b) => a.pos - b.pos);
-        store()[key] = { at: Date.now(), items, manner, scene: String(sc?.label || ''), len: plain(m.mes).length };
+        if (json?.cut && !items.length) throw new Error('ответ оборвался на полуслове — прибавь токенов в настройках Реплик');
+        const all = plain(m.mes).length, end = json?.cut ? endOf(m.mes, items.at(-1)) : all;
+        left = end < all - 200 && end > (old?.len || 0) && round < 4;
+        store()[key] = { at: Date.now(), items, manner, scene: String(sc?.label || ''), len: end };
         trimStore();
         saveMeta();
         busy.delete(key);
         if (!items.length && manual) toast('info', 'Реплик выбранных персонажей в посте не нашлось');
     } catch (e) {
         console.warn('[Реплики]', e);
-        busy.set(key, `err:${e?.message || e}`);
+        if (round === 1) busy.set(key, `err:${e?.message || e}`);      // дальше первого захода варианты уже есть — остаток доберёт следующий раз
         if (manual) toast('warning', esc(e?.message || e));
     } finally {
         if (busy.get(key) === 'run') busy.delete(key);
         paintSoon(i, 0);
     }
+    if (left && chatId() === cid && chat()[i] && keyOf(chat()[i], i) === key) await run(i, { manual, tail: true, round: round + 1 });
 }
+/** Докуда по прозе поста (в знаках) дошла эта реплика. */
+function endOf(mes, it) { return it && Number.isInteger(it.pos) ? plain(String(mes).slice(0, it.pos + String(it.cur || '').length)).length : 0; }
 
 /** Это ли персонаж t: по имени и прозвищам, а если стоит Life — и по его сверке имён (алиасы, «Тони» = «Tony»). */
 function sameAs(who, t) {
@@ -878,7 +932,7 @@ function chipHtml(i) {
     const st = busy.get(key);
     const rec = recOf(i);
     if (st === 'run') { const pn = settings().profile || ''; return `<span class="rp-spin"></span>${/carbon|карбон/i.test(pn) ? 'Карбон пишет' : /argon|аргон/i.test(pn) ? 'Аргон пишет' : 'Пишу'} варианты реплик…`; }
-    if (st?.startsWith('err:')) return `⚠ Варианты не вышли: ${esc(cut(st.slice(4), 80))} · <b>↻ ещё раз</b>`;
+    if (st?.startsWith('err:')) return `<span>⚠ Варианты не вышли: ${esc(cut(st.slice(4).replace(/\s*\([^()]*\)$/, ''), 80))}</span> <b>↻ ещё раз</b>`;
     if (rec?.items?.length) {
         const marked = document.querySelectorAll(`#chat .mes[mesid="${i}"] .mes_text .rp-line`).length;
         return `🗨 Варианты реплик · ${rec.items.length}${marked < rec.items.length ? ` <small>(в тексте отмечено ${marked})</small>` : ''}`;
